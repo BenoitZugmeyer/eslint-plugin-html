@@ -675,6 +675,91 @@ ifVersion(">= 5", describe, "compatibility with external HTML plugins", () => {
     ])
   })
 
+  ifVersion(
+    ">= 9",
+    it,
+    "runs JavaScript rules only on inline scripts in flat config",
+    async () => {
+      const visited = new Set()
+      const markupPlugin = require("@html-eslint/eslint-plugin")
+      const options = {
+        overrideConfigFile: true,
+        overrideConfig: {
+          files: ["**/*.html"],
+          plugins: {
+            "@markup": markupPlugin,
+            markupQuotes: markupPlugin,
+            scripts: eslintPluginHtml,
+            "@markup/observe": {
+              rules: {
+                nodes: {
+                  create() {
+                    return { "*": (node) => visited.add(node.type) }
+                  },
+                },
+              },
+            },
+          },
+          languageOptions: { parser: require("@html-eslint/parser") },
+          rules: {
+            "@markup/require-img-alt": "error",
+            "markupQuotes/quotes": ["error", "single"],
+            "@markup/observe/nodes": "error",
+            "no-console": "error",
+          },
+        },
+      }
+      const instance = new eslint.ESLint(options)
+      const filePath = "mixed-language.html"
+      const config = await instance.calculateConfigForFile(filePath)
+      const originalPluginNames = Object.keys(config.plugins)
+
+      const [result] = await instance.lintText(
+        '<img src="">\n<style>div > span { color: red }</style>\n<script>console.log("example")</script>\n',
+        { filePath }
+      )
+
+      const scriptNodes = [
+        "CallExpression",
+        "ExpressionStatement",
+        "Identifier",
+        "Literal",
+        "MemberExpression",
+        "Program",
+      ]
+      assert.deepStrictEqual([...visited].sort(), scriptNodes)
+      assert.deepStrictEqual(
+        result.messages.map(({ ruleId, line }) => [ruleId, line]),
+        [
+          ["@markup/require-img-alt", 1],
+          ["markupQuotes/quotes", 1],
+          ["no-console", 3],
+        ]
+      )
+      assert.deepStrictEqual(Object.keys(config.plugins), originalPluginNames)
+
+      visited.clear()
+      const filtered = new eslint.ESLint({
+        ...options,
+        ruleFilter: ({ ruleId }) =>
+          !["@markup/require-img-alt", "no-console"].includes(ruleId),
+      })
+      const [inlineResult] = await filtered.lintText(
+        [
+          '<!-- eslint @markup/observe/nodes: "error", markupQuotes/quotes: "off" -->',
+          '<img src="">',
+          '<script>/* eslint no-alert: "warn" */ console.log("example"); alert("example")</script>',
+        ].join("\n"),
+        { filePath }
+      )
+      assert.deepStrictEqual([...visited].sort(), scriptNodes)
+      assert.deepStrictEqual(
+        inlineResult.messages.map(({ ruleId, severity }) => [ruleId, severity]),
+        [["no-alert", 1]]
+      )
+    }
+  )
+
   it("fix", async () => {
     const result = await execute("other-html-plugins-compatibility.html", {
       ...BASE_HTML_ESLINT_CONFIG,

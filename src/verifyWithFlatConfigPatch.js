@@ -7,18 +7,16 @@ const pluginReference = require("./pluginReference")
 
 const PREPARE_RULE_NAME = "__eslint-plugin-html-prepare"
 const PREPARE_PLUGIN_NAME = "__eslint-plugin-html-prepare"
+const PREPARE_RULE_ID = `${PREPARE_PLUGIN_NAME}/${PREPARE_RULE_NAME}`
 
 module.exports = { createVerifyWithFlatConfigPatch }
 
 function createVerifyWithFlatConfigPatch(eslintModule, verifyWithFlatConfig) {
   return function (textOrSourceCode, providedConfig, providedOptions) {
-    const callOriginalVerify = () =>
-      verifyWithFlatConfig.call(
-        this,
-        textOrSourceCode,
-        providedConfig,
-        providedOptions
-      )
+    const callOriginalVerify = (
+      config = providedConfig,
+      options = providedOptions
+    ) => verifyWithFlatConfig.call(this, textOrSourceCode, config, options)
 
     if (!Object.values(providedConfig.plugins).includes(pluginReference)) {
       return callOriginalVerify()
@@ -31,10 +29,10 @@ function createVerifyWithFlatConfigPatch(eslintModule, verifyWithFlatConfig) {
       return callOriginalVerify()
     }
 
-    let messages
-    ;[messages, providedConfig] = verifyExternalHtmlPlugin(
+    const [messages, scriptConfig, scriptOptions] = verifyExternalHtmlPlugin(
       eslintModule,
       providedConfig,
+      providedOptions,
       callOriginalVerify
     )
 
@@ -59,7 +57,7 @@ function createVerifyWithFlatConfigPatch(eslintModule, verifyWithFlatConfig) {
     // Save code parts parsed source code so we don't have to parse it twice
     const sourceCodes = new WeakMap()
     const verifyCodePart = (codePart, { prepare, ignoreRules } = {}) => {
-      providedConfig.plugins[PREPARE_PLUGIN_NAME] = {
+      const preparePlugin = {
         rules: {
           [PREPARE_RULE_NAME]: {
             create(context) {
@@ -82,18 +80,22 @@ function createVerifyWithFlatConfigPatch(eslintModule, verifyWithFlatConfig) {
       const localMessages = verifyWithFlatConfig.call(
         this,
         sourceCodes.get(codePart) || String(codePart),
-        createNewConfig(providedConfig, {
+        createNewConfig(scriptConfig, {
+          plugins: {
+            ...scriptConfig.plugins,
+            [PREPARE_PLUGIN_NAME]: preparePlugin,
+          },
           rules: {
-            [`${PREPARE_PLUGIN_NAME}/${PREPARE_RULE_NAME}`]: "error",
-            ...(!ignoreRules && providedConfig.rules),
+            [PREPARE_RULE_ID]: "error",
+            ...(!ignoreRules && scriptConfig.rules),
           },
         }),
         ignoreRules
           ? {
-              ...providedOptions,
+              ...scriptOptions,
               reportUnusedDisableDirectives: false,
             }
-          : providedOptions
+          : scriptOptions
       )
 
       messages.push(
@@ -101,7 +103,7 @@ function createVerifyWithFlatConfigPatch(eslintModule, verifyWithFlatConfig) {
       )
     }
 
-    const languageOptions = providedConfig.languageOptions || {}
+    const languageOptions = scriptConfig.languageOptions || {}
     const parserOptions = languageOptions.parserOptions || {}
     const sourceType = languageOptions.sourceType || parserOptions.sourceType
     if (sourceType === "module") {
@@ -130,45 +132,80 @@ function tryRequire(name) {
   }
 }
 
-function findExternalHtmlPluginName(config) {
+function findExternalHtmlPluginNames(config) {
   if (!config.languageOptions || !config.languageOptions.parser) {
-    return
+    return []
   }
   for (const { parser, plugin } of externalHtmlPlugins) {
-    let parserModule = tryRequire(parser)
+    const parserModule = tryRequire(parser)
     if (config.languageOptions.parser === parserModule) {
       const pluginModule = tryRequire(plugin)
-      for (const [name, plugin] of Object.entries(config.plugins)) {
-        if (plugin === pluginModule) {
-          return name
-        }
+      const names = Object.keys(config.plugins).filter(
+        (name) => config.plugins[name] === pluginModule
+      )
+      if (names.length) {
+        return names
       }
     }
   }
+  return []
 }
 
-function verifyExternalHtmlPlugin(eslintModule, config, callOriginalVerify) {
-  const htmlPluginName = findExternalHtmlPluginName(config)
-  if (!htmlPluginName) {
-    return [[], config]
+function verifyExternalHtmlPlugin(
+  eslintModule,
+  config,
+  options,
+  callOriginalVerify
+) {
+  const htmlPluginNames = findExternalHtmlPluginNames(config)
+  if (!htmlPluginNames.length) {
+    return [[], config, options]
   }
 
-  const rules = {}
-  for (const name in config.rules) {
-    if (!name.startsWith(htmlPluginName + "/")) {
-      rules[name] = config.rules[name]
-    }
+  const isHtmlRule = (name) => {
+    // ESLint permits slashes in scoped plugin names.
+    const separator = name.startsWith("@")
+      ? name.lastIndexOf("/")
+      : name.indexOf("/")
+    return (
+      separator !== -1 && htmlPluginNames.includes(name.slice(0, separator))
+    )
+  }
+
+  const htmlRules = {}
+  const scriptRules = {}
+  for (const [name, rule] of Object.entries(config.rules || {})) {
+    const rules = isHtmlRule(name) ? htmlRules : scriptRules
+    rules[name] = rule
+  }
+
+  // Inline configuration can enable rules after ESLint reads config.rules.
+  const callerAllowsRule =
+    typeof options.ruleFilter === "function" ? options.ruleFilter : () => true
+  const htmlOptions = {
+    ...options,
+    ruleFilter: (rule) => isHtmlRule(rule.ruleId) && callerAllowsRule(rule),
+  }
+  const scriptOptions = {
+    ...options,
+    ruleFilter: (rule) =>
+      rule.ruleId === PREPARE_RULE_ID ||
+      (!isHtmlRule(rule.ruleId) && callerAllowsRule(rule)),
   }
 
   return [
-    callOriginalVerify(),
+    callOriginalVerify(
+      createNewConfig(config, { rules: htmlRules }),
+      htmlOptions
+    ),
     createNewConfig(config, {
       languageOptions: {
         ...config.languageOptions,
         parser: eslintModule.require("espree"),
       },
-      rules,
+      rules: scriptRules,
     }),
+    scriptOptions,
   ]
 }
 
@@ -177,6 +214,10 @@ function verifyExternalHtmlPlugin(eslintModule, config, callOriginalVerify) {
  * original.
  */
 function createNewConfig(originalConfig, overrides) {
+  // Early flat config stores normalized options in a plain object.
+  if (originalConfig.constructor === Object) {
+    return { ...originalConfig, ...overrides }
+  }
   const options = originalConfig.toJSON()
   options.plugins = originalConfig.plugins
   options.languageOptions = originalConfig.languageOptions
